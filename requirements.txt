@@ -1,11 +1,12 @@
-fastapi==0.110.0
-uvicorn[standard]==0.29.0
-pydantic==2.7.0
-yfinance==0.2.38
-feedparser==6.0.11
-nltk==3.8.1
-numpy==1.24.3
-pandas==2.0.3
-scikit-learn==1.2.2
-arch==6.1.0
-tensorflow-cpu==2.13.0
+# Runtime dependencies (also used by Vercel). TensorFlow is optional: see requirements-ml.txt.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.7
+yfinance>=0.2.40
+feedparser>=6.0
+nltk>=3.8
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.4
+arch>=6.3
+pytz>=2024.1

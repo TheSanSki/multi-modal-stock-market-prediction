@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytz
 import urllib.parse
 import re
+import calendar
 
 import pandas as pd
 import numpy as np
@@ -17,7 +18,10 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger(__name__)
 
 # Lexicon Enhancement Rule
-nltk.download('vader_lexicon', quiet=True)
+try:
+    nltk.data.find('sentiment/vader_lexicon')
+except LookupError:
+    nltk.download('vader_lexicon', quiet=True)
 sia = SentimentIntensityAnalyzer()
 sia.lexicon.update({
     'bearish': -1.5, 
@@ -74,11 +78,15 @@ def fetch_market_data(ticker: str, period: str = "1y") -> pd.DataFrame:
 
 def fetch_and_score_raw_sentiment(company_name: str, ticker: str) -> List[Dict[str, Any]]:
     """
-    Fetches Google News RSS and mimics Social Streams, returning scored sentiments.
+    Fetches Google News RSS headlines for the company and scores them with VADER.
+
+    Google News RSS only returns recent articles (roughly the last few weeks),
+    so older trading days get a neutral sentiment of 0.0. See README
+    "Limitations".
     
     Args:
         company_name (str): Company name for news search.
-        ticker (str): Ticker for social stream simulation.
+        ticker (str): Ticker symbol (unused, kept for API compatibility).
         
     Returns:
         List[Dict[str, Any]]: A list of dictionaries containing source, timestamp, compound score, and engagement.
@@ -96,8 +104,6 @@ def fetch_and_score_raw_sentiment(company_name: str, ticker: str) -> List[Dict[s
             score = sia.polarity_scores(text_clean)['compound']
             
             if hasattr(entry, 'published_parsed') and entry.published_parsed:
-                import time
-                import calendar
                 dt = datetime.fromtimestamp(calendar.timegm(entry.published_parsed), tz=timezone.utc)
             else:
                 dt = datetime.now(timezone.utc)
@@ -110,34 +116,6 @@ def fetch_and_score_raw_sentiment(company_name: str, ticker: str) -> List[Dict[s
             })
     except Exception as e:
         logger.warning(f"Failed to scrape Google News: {e}")
-        
-    try:
-        # Social Stream Generation (Mock fallback)
-        now = datetime.now(timezone.utc)
-        for i in range(1, 15): # Generate a couple weeks of data
-            past_dt = now - timedelta(days=i * 0.75)
-            
-            # Reddit mimic
-            text_reddit = f"${ticker} is looking super bullish right now. huge squeeze incoming!"
-            score_reddit = sia.polarity_scores(text_reddit.lower())['compound']
-            results.append({
-                "source": "reddit",
-                "timestamp": past_dt,
-                "compound": score_reddit,
-                "engagement": np.random.randint(50, 1000)
-            })
-            
-            # Twitter mimic
-            text_twitter = f"Just bought more $ {ticker}. Ready to rally."
-            score_twitter = sia.polarity_scores(text_twitter.lower())['compound']
-            results.append({
-                "source": "twitter",
-                "timestamp": past_dt - timedelta(hours=3),
-                "compound": score_twitter,
-                "engagement": np.random.randint(10, 500)
-            })
-    except Exception as e:
-        logger.warning(f"Failed to generate social stream: {e}")
         
     return results
 
@@ -153,6 +131,8 @@ def aggregate_sentiment_to_calendar(sentiment_data: List[Dict[str, Any]], tradin
         pd.Series: Sentiment index aligned to trading dates.
     """
     est = pytz.timezone('America/New_York')
+    # Source weights. Only 'news' is collected today; the others are kept so
+    # social sources can be added later without changing the formula.
     weight_map = {'news': 0.50, 'reddit': 0.30, 'twitter': 0.20}
     processed_sentiments = []
     

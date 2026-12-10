@@ -19,7 +19,7 @@
             <div class="header-body">
                 <div class="header-left">
                     <h1 class="site-title">Quantitative<br>Price Predictor.</h1>
-                    <p class="site-desc">Enter a ticker and company to run LSTM and Random Forest models against 90-day price horizons. All computation runs server-side.</p>
+                    <p class="site-desc">Enter a ticker and company name. The server trains a Random Forest (and an LSTM when TensorFlow is available) on two years of daily returns, then draws a 90-day GARCH + Monte Carlo uncertainty band.</p>
                 </div>
                 <form id="predictionForm" class="control-form">
                     <div class="field-group">
@@ -81,6 +81,15 @@
                     <div class="metric-card">
                         <div class="metric-label">Historical Low</div>
                         <div class="metric-value accent-neg" id="metricLow">--</div>
+                    </div>
+                    <div class="metric-card" title="Random Forest one-day-ahead predictions on the most recent 20% of history, which it never trained on. Naive = always predict a 0% return.">
+                        <div class="metric-label">RF Backtest</div>
+                        <div class="metric-value metric-value--sm" id="metricBacktest">--</div>
+                        <div class="metric-sub" id="metricBacktestSub">--</div>
+                    </div>
+                    <div class="metric-card" title="Average VADER score of recent Google News headlines (last 5 trading days, -1 to 1).">
+                        <div class="metric-label">News Sentiment (5d)</div>
+                        <div class="metric-value metric-value--sm" id="metricSentiment">--</div>
                     </div>
                 </div>
             </section>
