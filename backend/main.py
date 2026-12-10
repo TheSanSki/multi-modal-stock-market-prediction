@@ -1,146 +1,153 @@
-import sys
-import os
+"""FastAPI app: POST /api/predict returns historical prices, model forecasts
+and a GARCH + Monte Carlo uncertainty envelope.
 
-# Robust path-correction fallback script
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+Run locally:  uvicorn backend.main:app --reload
+"""
 
 import logging
-from typing import List
+import os
+from pathlib import Path
 from datetime import timedelta
-import pandas as pd
-import numpy as np
+from typing import Dict, List, Optional
 
+import numpy as np
+import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-# Internal Module Integration
 from backend.data_pipeline import build_integrated_pipeline
+from backend.ML_models import (
+    DEFAULT_WINDOW,
+    RandomForestForecaster,
+    evaluate_one_step,
+    make_sliding_windows,
+    recursive_multi_step_forecast,
+    train_lstm_configuration,
+    train_random_forest_baseline,
+)
 from backend.quantitative import calculate_log_returns, forecast_volatility, generate_monte_carlo_envelope
 
-# Attempt to import ML_models components, fallback to mock if not yet implemented
-try:
-    from backend.ML_models import (
-        prepare_sliding_windows,
-        train_lstm_configuration,
-        train_random_forest_baseline,
-        recursive_multi_step_forecast,
-        inverse_transform_predictions
-    )
-except ImportError:
-    # Fallback mock functions if ML_models.py is still empty
-    def prepare_sliding_windows(df): return None, None, None
-    def train_lstm_configuration(X, y): return None
-    def train_random_forest_baseline(X, y): return None
-    def recursive_multi_step_forecast(model, df, horizon): return np.zeros(horizon)
-    def inverse_transform_predictions(scaler, scaled_data): return scaled_data
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
 
+MC_SEED = 7  # fixed so the same request returns the same envelope
 
-app = FastAPI()
+app = FastAPI(title="Multi-Modal Stock Predictor")
 
-# Guarantee routing networks allow decoupled calls
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows cross-origin requests from Vercel dynamic static domains
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=["*"],  # public, read-only API with no cookies
+    allow_credentials=False,  # browsers reject credentials combined with a wildcard origin
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
 
-# Request Schema
 class PredictionRequest(BaseModel):
-    ticker: str = Field(..., min_length=1, description="Stock ticker symbol (e.g., AAPL)")
-    company_name: str = Field(..., min_length=1, description="Company name for sentiment extraction")
-    horizon: int = Field(default=90, ge=1, le=120, description="Forecast horizon in days")
+    ticker: str = Field(..., min_length=1, max_length=10, description="Stock ticker symbol, e.g. AAPL")
+    company_name: str = Field(..., min_length=1, max_length=100, description="Company name for the news search")
+    horizon: int = Field(default=90, ge=1, le=120, description="Forecast horizon in trading days")
 
-# Response Schema
+
+class Backtest(BaseModel):
+    """One-day-ahead hold-out results for the Random Forest (last 20% of history)."""
+
+    n_train: int
+    n_test: int
+    rmse: float
+    naive_rmse: float
+    directional_accuracy: float
+
+
 class PredictionResponse(BaseModel):
     dates: List[str]
     historical_dates: List[str]
     historical_prices: List[float]
-    lstm_median_path: List[float]
+    lstm_median_path: Optional[List[float]]  # null when TensorFlow isn't installed (e.g. on Vercel)
     rf_median_path: List[float]
     lower_volatility_bound: List[float]
     upper_volatility_bound: List[float]
+    recent_sentiment: float
+    backtest: Backtest
+
+
+@app.get("/api/health")
+def health() -> Dict[str, str]:
+    return {"status": "ok"}
+
+
+def _price_path(last_price: float, log_returns: np.ndarray) -> List[float]:
+    """Deterministic price path implied by a sequence of predicted log returns."""
+    return (last_price * np.exp(np.cumsum(log_returns))).tolist()
+
 
 @app.post("/api/predict", response_model=PredictionResponse)
-def predict_stock_endpoint(request: PredictionRequest):
+def predict_stock_endpoint(request: PredictionRequest) -> PredictionResponse:
+    ticker = request.ticker.strip().upper()
+    logger.info("Prediction for %s (%s), horizon %d", ticker, request.company_name, request.horizon)
+
+    df = build_integrated_pipeline(ticker=ticker, company_name=request.company_name, period="2y")
+    if df.empty or "Close" not in df.columns or len(df) <= DEFAULT_WINDOW + 30:
+        raise HTTPException(status_code=404, detail=f"Not enough price history found for '{ticker}'.")
+
     try:
-        logger.info(f"Initiating prediction matrix for {request.ticker} ({request.company_name}), horizon: {request.horizon}")
-        
-        # 1. Data Ingestion Phase
-        df = build_integrated_pipeline(ticker=request.ticker, company_name=request.company_name, period="2y")
-        if df.empty or 'Close' not in df.columns:
-            raise ValueError("Data ingestion failed. Empty dataframe returned.")
-            
-        historical_dates = [d.strftime('%Y-%m-%d') for d in pd.to_datetime(df.index)]
-        historical_prices = df['Close'].tolist()
+        historical_dates = [d.strftime("%Y-%m-%d") for d in pd.to_datetime(df.index)]
+        historical_prices = df["Close"].astype(float).tolist()
         last_price = historical_prices[-1]
-        
-        # 2. Transformation & Split
-        log_returns = calculate_log_returns(df['Close'])
-        df['Log_Returns'] = log_returns
-        df = df.dropna()
-        
-        # Sliding window partition
-        X_train, y_train, scaler = prepare_sliding_windows(df)
-        
-        # 3. Model Generation Engine
-        lstm_model = train_lstm_configuration(X_train, y_train)
-        rf_model = train_random_forest_baseline(X_train, y_train)
-        
-        # 4. Forecasting Matrix
-        expected_returns_lstm_scaled = recursive_multi_step_forecast(lstm_model, df, request.horizon)
-        expected_returns_rf_scaled = recursive_multi_step_forecast(rf_model, df, request.horizon)
-        
-        # Expected returns (assuming model predicts scaled log returns)
-        expected_returns_lstm = inverse_transform_predictions(scaler, expected_returns_lstm_scaled)
-        expected_returns_rf = inverse_transform_predictions(scaler, expected_returns_rf_scaled)
-        
-        # 5. Stochastic Volatility Layers
-        forecasted_vols = forecast_volatility(df['Log_Returns'], horizon=request.horizon)
-        
-        # Monte Carlo Simulation Engine
-        mc_results = generate_monte_carlo_envelope(
-            current_price=last_price,
-            expected_returns=expected_returns_lstm, # using LSTM as the primary drift vector
-            forecasted_vols=forecasted_vols,
-            horizon=request.horizon,
-            num_simulations=1000
+
+        # Drop the artificial 0.0 return on the first day before modelling.
+        returns = calculate_log_returns(df["Close"]).iloc[1:].to_numpy()
+
+        # 1. Models: next-day log return from the previous DEFAULT_WINDOW returns.
+        data = make_sliding_windows(returns, DEFAULT_WINDOW)
+        last_window = returns[-DEFAULT_WINDOW:]
+
+        rf_model = train_random_forest_baseline(data.X, data.y)
+        rf_returns = recursive_multi_step_forecast(rf_model, last_window, request.horizon)
+
+        lstm_model = train_lstm_configuration(data.X, data.y)
+        lstm_returns = (
+            recursive_multi_step_forecast(lstm_model, last_window, request.horizon) if lstm_model is not None else None
         )
-        
-        # Generate LSTM Price Path
-        lstm_price_path = mc_results['median_prediction']
-        
-        # Generate RF Price Path
-        mc_results_rf = generate_monte_carlo_envelope(
+
+        # 2. Uncertainty: GARCH(1,1) volatility + Monte Carlo around the primary model's drift.
+        vols = forecast_volatility(pd.Series(returns), horizon=request.horizon)
+        primary_returns = lstm_returns if lstm_returns is not None else rf_returns
+        envelope = generate_monte_carlo_envelope(
             current_price=last_price,
-            expected_returns=expected_returns_rf,
-            forecasted_vols=forecasted_vols,
+            expected_returns=primary_returns,
+            forecasted_vols=vols,
             horizon=request.horizon,
-            num_simulations=100
+            num_simulations=1000,
+            seed=MC_SEED,
         )
-        rf_price_path = mc_results_rf['median_prediction']
-        
-        # 6. De-scaling and Output Structuring
-        last_date = df.index[-1]
-        future_dates_idx = pd.bdate_range(start=last_date + timedelta(days=1), periods=request.horizon)
-        future_dates = future_dates_idx.strftime('%Y-%m-%d').tolist()
-        
+
+        # 3. Honest evaluation: how does the RF do on unseen recent history?
+        backtest = evaluate_one_step(returns, RandomForestForecaster, DEFAULT_WINDOW)
+
+        future_dates = pd.bdate_range(start=df.index[-1] + timedelta(days=1), periods=request.horizon)
+        recent_sentiment = float(df["Sentiment"].iloc[-5:].mean()) if "Sentiment" in df else 0.0
+
         return PredictionResponse(
-            dates=future_dates,
+            dates=future_dates.strftime("%Y-%m-%d").tolist(),
             historical_dates=historical_dates,
             historical_prices=historical_prices,
-            lstm_median_path=lstm_price_path,
-            rf_median_path=rf_price_path,
-            lower_volatility_bound=mc_results['lower_bound'],
-            upper_volatility_bound=mc_results['upper_bound']
+            lstm_median_path=_price_path(last_price, lstm_returns) if lstm_returns is not None else None,
+            rf_median_path=_price_path(last_price, rf_returns),
+            lower_volatility_bound=envelope["lower_bound"],
+            upper_volatility_bound=envelope["upper_bound"],
+            recent_sentiment=0.0 if np.isnan(recent_sentiment) else recent_sentiment,
+            backtest=Backtest(**backtest),
         )
-        
-    except Exception as e:
-        logger.error(f"Internal quantitative engine computation failure: {e}")
-        raise HTTPException(status_code=500, detail="Internal quantitative engine computation failure.")
+    except Exception:
+        logger.exception("Prediction pipeline failed for %s", ticker)
+        raise HTTPException(status_code=500, detail="Prediction pipeline failed. See server logs.")
+
+
+# Local development convenience: `uvicorn backend.main:app` also serves the
+# dashboard at http://127.0.0.1:8000. On Vercel the static build serves it.
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if FRONTEND_DIR.is_dir() and not os.environ.get("VERCEL"):
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

@@ -17,6 +17,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const metricRfRoi = document.getElementById('metricRfRoi');
     const metricHigh = document.getElementById('metricHigh');
     const metricLow = document.getElementById('metricLow');
+    const metricBacktest = document.getElementById('metricBacktest');
+    const metricBacktestSub = document.getElementById('metricBacktestSub');
+    const metricSentiment = document.getElementById('metricSentiment');
 
     let chartInstance = null;
 
@@ -36,12 +39,11 @@ document.addEventListener('DOMContentLoaded', () => {
         submitBtn.classList.add('opacity-50', 'cursor-not-allowed');
 
         try {
-            // Dynamic API Root Gateway Isolation
-            const API_BASE_URL = window.location.origin.includes('localhost') || window.location.origin.includes('127.0.0.1')
-              ? 'http://127.0.0.1:8000'
-              : window.location.origin;
+            // Same origin by default: uvicorn serves this page locally and Vercel
+            // routes /api to the backend in production. Opening index.html
+            // straight from disk falls back to a local uvicorn on port 8000.
+            const API_BASE_URL = window.location.protocol === 'file:' ? 'http://127.0.0.1:8000' : '';
 
-            // Network API Request Handler
             const response = await fetch(`${API_BASE_URL}/api/predict`, {
                 method: 'POST',
                 headers: {
@@ -55,9 +57,8 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
             if (!response.ok) {
-                const errorText = await response.text();
-                console.error("Server Execution Error Traceout Context:", errorText);
-                throw new Error(`Server returned error status payload code: ${response.status}`);
+                const body = await response.json().catch(() => null);
+                throw new Error(body?.detail || `Server error (${response.status})`);
             }
 
             const data = await response.json();
@@ -84,33 +85,42 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     function updateMetrics(data) {
-        const lastClose = data.historical_prices[data.historical_prices.length - 1];
-        const targetLstm = data.lstm_median_path[data.lstm_median_path.length - 1];
-        const targetRf = data.rf_median_path[data.rf_median_path.length - 1];
-        const rangeLower = data.lower_volatility_bound[data.lower_volatility_bound.length - 1];
-        const rangeUpper = data.upper_volatility_bound[data.upper_volatility_bound.length - 1];
+        const last = (arr) => arr[arr.length - 1];
+        const lastClose = last(data.historical_prices);
+        const hasLstm = Array.isArray(data.lstm_median_path);
 
         const formatCurrency = (val) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(val);
         const formatPercent = (val) => new Intl.NumberFormat('en-US', { style: 'percent', minimumFractionDigits: 2 }).format(val);
+        const setRoi = (el, target) => {
+            const roi = (target - lastClose) / lastClose;
+            el.textContent = formatPercent(roi);
+            el.className = roi >= 0 ? 'metric-sub accent-pos' : 'metric-sub accent-neg';
+        };
 
         metricClose.textContent = formatCurrency(lastClose);
-        metricLstm.textContent = formatCurrency(targetLstm);
-        metricRf.textContent = formatCurrency(targetRf);
-        metricVolatility.textContent = `${formatCurrency(rangeLower)} - ${formatCurrency(rangeUpper)}`;
 
-        const lstmRoi = (targetLstm - lastClose) / lastClose;
-        const rfRoi = (targetRf - lastClose) / lastClose;
-        const histHigh = Math.max(...data.historical_prices);
-        const histLow = Math.min(...data.historical_prices);
+        // The LSTM only runs when TensorFlow is installed on the server.
+        metricLstm.closest('.metric-card').classList.toggle('hidden', !hasLstm);
+        if (hasLstm) {
+            metricLstm.textContent = formatCurrency(last(data.lstm_median_path));
+            setRoi(metricLstmRoi, last(data.lstm_median_path));
+        }
 
-        metricLstmRoi.textContent = formatPercent(lstmRoi);
-        metricLstmRoi.className = lstmRoi >= 0 ? "metric-sub accent-pos" : "metric-sub accent-neg";
-        
-        metricRfRoi.textContent = formatPercent(rfRoi);
-        metricRfRoi.className = rfRoi >= 0 ? "metric-sub accent-pos" : "metric-sub accent-neg";
+        metricRf.textContent = formatCurrency(last(data.rf_median_path));
+        setRoi(metricRfRoi, last(data.rf_median_path));
 
-        metricHigh.textContent = formatCurrency(histHigh);
-        metricLow.textContent = formatCurrency(histLow);
+        metricVolatility.textContent = `${formatCurrency(last(data.lower_volatility_bound))} - ${formatCurrency(last(data.upper_volatility_bound))}`;
+        metricHigh.textContent = formatCurrency(Math.max(...data.historical_prices));
+        metricLow.textContent = formatCurrency(Math.min(...data.historical_prices));
+
+        // Backtest: one-day-ahead RF error vs. a "predict 0% return" baseline.
+        const bt = data.backtest;
+        const beatsNaive = bt.rmse < bt.naive_rmse;
+        metricBacktest.textContent = `${formatPercent(bt.directional_accuracy)} direction`;
+        metricBacktestSub.textContent = `RMSE ${bt.rmse.toFixed(4)} vs naive ${bt.naive_rmse.toFixed(4)} (${bt.n_test} days)`;
+        metricBacktestSub.className = beatsNaive ? 'metric-sub accent-pos' : 'metric-sub accent-neg';
+
+        metricSentiment.textContent = data.recent_sentiment.toFixed(2);
     }
 
     function renderChart(data) {
@@ -125,21 +135,20 @@ document.addEventListener('DOMContentLoaded', () => {
         const labels = [...data.historical_dates, ...data.dates];
         
         // Pad future arrays with nulls for historical period so they align correctly
-        const padHistory = new Array(data.historical_dates.length).fill(null);
         // Connect the last historical point to the future paths
         const connectHistory = new Array(data.historical_dates.length - 1).fill(null);
         connectHistory.push(data.historical_prices[data.historical_prices.length - 1]);
 
-        const lstmPath = [...connectHistory, ...data.lstm_median_path.slice(1)];
-        const rfPath = [...connectHistory, ...data.rf_median_path.slice(1)];
-        const upperPath = [...connectHistory, ...data.upper_volatility_bound.slice(1)];
-        const lowerPath = [...connectHistory, ...data.lower_volatility_bound.slice(1)];
+        // Forecast arrays start at the first *future* date, so append them in full
+        // after the anchor point (the last historical close).
+        const rfPath = [...connectHistory, ...data.rf_median_path];
+        const upperPath = [...connectHistory, ...data.upper_volatility_bound];
+        const lowerPath = [...connectHistory, ...data.lower_volatility_bound];
         
         // Historical path padded with nulls for future
         const padFuture = new Array(data.dates.length).fill(null);
         const historicalPath = [...data.historical_prices, ...padFuture];
 
-        // Chart.js Configuration Matrix
         chartInstance = new Chart(ctx, {
             type: 'line',
             data: {
@@ -170,15 +179,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         label: 'Historical Spot Price',
                         data: historicalPath,
                         borderColor: '#1A1410',
-                        borderWidth: 2,
-                        pointRadius: 0,
-                        fill: false,
-                        tension: 0.1
-                    },
-                    {
-                        label: 'LSTM Forecast',
-                        data: lstmPath,
-                        borderColor: '#C8A24E',
                         borderWidth: 2,
                         pointRadius: 0,
                         fill: false,
@@ -244,5 +244,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
         });
+
+        // The LSTM line is only drawn when the server returned one.
+        if (Array.isArray(data.lstm_median_path)) {
+            chartInstance.data.datasets.push({
+                label: 'LSTM Forecast',
+                data: [...connectHistory, ...data.lstm_median_path],
+                borderColor: '#C8A24E',
+                borderWidth: 2,
+                pointRadius: 0,
+                fill: false,
+                tension: 0.1
+            });
+            chartInstance.update();
+        }
     }
 });

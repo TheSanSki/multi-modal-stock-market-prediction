@@ -1,5 +1,5 @@
 import logging
-from typing import List, Dict
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -90,17 +90,19 @@ def generate_monte_carlo_envelope(
     expected_returns: np.ndarray,
     forecasted_vols: np.ndarray,
     horizon: int = 90,
-    num_simulations: int = 1000
+    num_simulations: int = 1000,
+    seed: Optional[int] = None,
 ) -> Dict[str, List[float]]:
     """
     Generates a Monte Carlo simulation envelope for future price paths.
     
     Args:
         current_price (float): The last observed closing price.
-        expected_returns (np.ndarray): Length H array of daily expected returns forecasted by the ML models.
+        expected_returns (np.ndarray): Length H array of expected daily *log* returns forecasted by the ML models.
         forecasted_vols (np.ndarray): Length H array of GARCH forecasted daily volatilities.
         horizon (int): Number of days to simulate.
         num_simulations (int): Number of paths to simulate.
+        seed (int, optional): Seed for reproducible simulations.
         
     Returns:
         Dict[str, List[float]]: A dictionary containing the upper_bound (95th percentile),
@@ -113,16 +115,19 @@ def generate_monte_carlo_envelope(
     forecasted_vols = np.clip(forecasted_vols, a_min=1e-6, a_max=None)
     
     # Create random standard normal samples: shape (horizon, num_simulations)
-    Z = np.random.standard_normal((horizon, num_simulations))
+    rng = np.random.default_rng(seed)
+    Z = rng.standard_normal((horizon, num_simulations))
     
     # Prepare expected_returns and forecasted_vols to broadcast over simulations
     # Reshape to (horizon, 1)
     mu = expected_returns.reshape(-1, 1)
     sigma = forecasted_vols.reshape(-1, 1)
     
-    # Calculate the daily drift and diffusion terms
-    # (r_hat_{t+1} - 0.5 * sigma_{t+1}^2) + sigma_{t+1} * Z
-    daily_returns = (mu - 0.5 * sigma**2) + sigma * Z
+    # Daily log return = mu_{t+1} + sigma_{t+1} * Z.
+    # The models already predict the mean *log* return, so no Ito correction
+    # (-0.5 * sigma^2) is applied; that term converts an arithmetic mean
+    # return into a log drift and would double-count here.
+    daily_returns = mu + sigma * Z
     
     # Add an initial row of zeros for cumulative sum to start at zero
     # So we have shape (horizon + 1, num_simulations)

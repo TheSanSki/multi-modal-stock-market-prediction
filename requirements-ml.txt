@@ -1,0 +1,3 @@
+# Adds the LSTM model. Too large for Vercel's serverless functions, so local use only.
+-r requirements.txt
+tensorflow>=2.16
